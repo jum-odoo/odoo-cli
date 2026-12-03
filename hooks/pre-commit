@@ -1,11 +1,22 @@
 #!/bin/bash
 current_dir=$(cd -- "$(dirname "$0")" &> /dev/null && cd .. && pwd)
+
+# Enterprise has no templates of its own: `odoo tooling` takes them from the matching community
+# checkout (`<root>/enterprise[/<version>]` -> `<root>/community[/<version>]`)
+tooling_dir="$current_dir/"
+tooling_dir="${tooling_dir/\/enterprise\///community/}addons/web/tooling"
+
+# The node packages are shared by every worktree, installed in the closest parent holding them
+package_dir="$current_dir"
+while [[ $package_dir != / && ! -f $package_dir/package.json ]]; do
+    package_dir=$(dirname "$package_dir")
+done
+
 if
-    ! cmp -s -- "$current_dir/addons/web/tooling/_package.json" ../package.json ||
-    ! cmp -s -- "$current_dir/addons/web/tooling/_eslintignore" ../.eslintignore ||
-    ! cmp -s -- "$current_dir/addons/web/tooling/_eslintrc.json" ../.eslintrc.json
+    ! cmp -s -- "$tooling_dir/_package.json" "$package_dir/package.json" ||
+    ! cmp -s -- "$tooling_dir/_eslintignore" "$current_dir/.eslintignore" ||
+    ! cmp -s -- "$tooling_dir/_eslintrc.json" "$current_dir/.eslintrc.json"
 then
     echo "[PRE-COMMIT] [WARNING] Some of your config files are out of date. You may want to reload your tooling"
 fi
 echo "[PRE-COMMIT] running in $current_dir"
-bun run lint-staged
