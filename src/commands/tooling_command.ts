@@ -1,5 +1,5 @@
-import { cp, readdir, readFile, rm, writeFile } from "fs/promises";
-import { isAbsolute, join, relative, sep } from "path";
+import { cp, rm } from "fs/promises";
+import { join } from "path";
 import { Command } from "../command";
 import {
     ADDON_PATHS,
@@ -7,12 +7,10 @@ import {
     COMMUNITY_ROOT_PATH,
     ENTERPRISE_PATH,
     ENTERPRISE_ROOT_PATH,
-    MANIFEST_FILE_NAME,
-    SRC_PATH,
 } from "../constants";
 import { HIGHLIGHT, logger } from "../logger";
 import { $ } from "../process";
-import { ensureDirectory, fileExists, filtered, mapped, sorted } from "../utils";
+import { ensureDirectory } from "../utils";
 
 const { brightGreen, brightYellow } = HIGHLIGHT;
 
@@ -29,98 +27,6 @@ function catchMissingFile<T extends (...args: any[]) => PromiseLike<any>>(fn: T)
     };
 }
 
-async function getWorktreePaths(rootPath: string) {
-    const worktreeList = await $`cd ${rootPath} && git worktree list --porcelain`;
-    const worktreePaths: string[] = [];
-    for (const line of worktreeList.split("\n")) {
-        if (!line.startsWith("worktree ")) {
-            continue;
-        }
-        const worktreePath = line.slice("worktree ".length).trim();
-        const relativePath = relative(rootPath, worktreePath);
-        if (relativePath && !relativePath.startsWith("..") && !isAbsolute(relativePath)) {
-            worktreePaths.push(relativePath.split(sep).join("/"));
-        }
-    }
-    return worktreePaths;
-}
-
-async function writeJsConfig(rootPath: string, source: string) {
-    function formatRoots(object: any, key: string) {
-        const initialList: string[] | undefined = object[key];
-        if (!initialList) {
-            return;
-        }
-        const list: string[] = [];
-        for (const path of initialList) {
-            const [prefix, ...pathParts] = path.split(sep);
-            if (prefix === "addons") {
-                list.push(join(relativeCommunity, ...pathParts));
-            } else {
-                list.push(path);
-            }
-        }
-        object[key] = list;
-    }
-
-    async function gatherPath(path: string) {
-        const [manifestExists, srcExists] = await Promise.all([
-            fileExists(join(path, MANIFEST_FILE_NAME)),
-            fileExists(join(path, SRC_PATH)),
-        ]);
-        // Skip addons with no '__manifest__.py' or 'static/src'
-        if (manifestExists && srcExists) {
-            pathEntries.push([
-                join(`@${path.split(sep).at(-1)}`, "*"),
-                [join(relative(rootPath, path), SRC_PATH, "*")],
-            ]);
-        }
-    }
-
-    async function gatherPaths(path: string) {
-        const items = await readdir(path);
-        await Promise.all(mapped(items, (item) => gatherPath(join(path, item))));
-    }
-
-    const destination = join(rootPath, "jsconfig.json");
-    const file = await readFile(source, "utf-8");
-    const config = JSON.parse(file);
-    config.compilerOptions ||= {};
-    config.compilerOptions.baseUrl ||= ".";
-    config.exclude ||= [];
-    config.exclude = config.exclude.map((exclude: string) => {
-        if (exclude === "**/l10n*") {
-            // Correct the 'l10n*' blanket exclude to only match 'l10n_*' addons
-            // (otherwise it will exclude the '@web/core/l10n/' folder).
-            return "**/l10n_*";
-        }
-        return exclude;
-    });
-    for (const worktreePath of await getWorktreePaths(rootPath)) {
-        if (!config.exclude.includes(worktreePath)) {
-            config.exclude.push(worktreePath);
-        }
-    }
-    const relativeCommunity = relative(rootPath, ADDON_PATHS.community);
-    const relativeEnterprise = relative(rootPath, ADDON_PATHS.enterprise);
-
-    // Paths
-    const pathEntries: [string, string[]][] = [];
-    await Promise.all([gatherPaths(ADDON_PATHS.community), gatherPaths(ADDON_PATHS.enterprise)]);
-    config.compilerOptions.paths = Object.fromEntries(sorted(pathEntries, 0));
-
-    formatRoots(config.compilerOptions, "typeRoots");
-    config.compilerOptions.typeRoots = [
-        join(relativeCommunity, "*", SRC_PATH, "**", "@types"),
-        join(relativeEnterprise, "*", SRC_PATH, "**", "@types"),
-        ...filtered(config.compilerOptions.typeRoots, (root: string) => !root.startsWith("*")),
-    ];
-    formatRoots(config, "exclude");
-    formatRoots(config, "include");
-
-    await writeFile(destination, JSON.stringify(config, null, 4), "utf-8");
-}
-
 // `rootPath` is the current (possibly version-worktree) directory. `installPath` is the true repo
 // checkout root, shared by every worktree of that repo.
 //
@@ -129,12 +35,12 @@ async function writeJsConfig(rootPath: string, source: string) {
 // single shared copy is enough and avoids the duplicate-`node_modules` plugin-resolution conflict
 // a per-worktree install causes (two physically different copies of the same plugin).
 //
-// Everything else stays at `rootPath` because it does NOT resolve by walking up: `jsconfig.json`'s
-// paths depend on this worktree's own nesting; `.eslintignore` is only ever read from ESLint's own
-// CWD, never inherited from a parent directory; and git's `core.hooksPath` is resolved against
-// each worktree's own top-level directory, so `.hooks` must physically exist in every worktree for
-// commits made there to run it. `.eslintrc.json` would technically cascade fine from a single
-// shared copy, but is kept alongside the other config for consistency.
+// Everything else stays at `rootPath` because it does NOT resolve by walking up: `.eslintignore`
+// is only ever read from ESLint's own CWD, never inherited from a parent directory; and git's
+// `core.hooksPath` is resolved against each worktree's own top-level directory, so `.hooks` must
+// physically exist in every worktree for commits made there to run it. `.eslintrc.json` would
+// technically cascade fine from a single shared copy, but is kept alongside the other config for
+// consistency.
 // Per-worktree cleanup only — leaves the shared node packages at `installPath` untouched, so a
 // `reload` (which tears down and rebuilds the per-worktree config when switching worktrees, or
 // after the templates change) never forces a reinstall of packages that haven't changed.
@@ -145,7 +51,6 @@ async function _disableWorktree(rootPath: string) {
     await Promise.all([
         remove(join(rootPath, ".eslintignore")),
         remove(join(rootPath, ".eslintrc.json")),
-        remove(join(rootPath, "jsconfig.json")),
         remove(join(rootPath, HOOKS_FOLDER), { recursive: true }),
     ]);
 }
@@ -175,7 +80,6 @@ async function _enable(rootPath: string, installPath: string) {
         // Shared node package manifest
         copy(join(TOOLING_PATH, "_package.json"), join(installPath, "package.json")),
     ]);
-    await writeJsConfig(rootPath, join(TOOLING_PATH, "_jsconfig.json"));
 
     // Setup git hooks
     await $`cd ${rootPath} && git config core.hooksPath ${HOOKS_FOLDER} &2>/dev/null`;
