@@ -1,6 +1,6 @@
 import type { Command, CommandHelp, CommandResolver } from "./command";
 import { ADDON_PATHS, CONFIG_PATH, DEBUG_KEYWORD, setDebug } from "./constants";
-import { ensureOdooConfig, parseAddons } from "./utils";
+import { parseAddons } from "./utils";
 
 export interface CommandOptionDefinition {
     autoInclude?: boolean;
@@ -131,12 +131,9 @@ CommandOption.register({
     name: "config",
     short: "c",
     flag: true,
-    defaultValues: async () => {
-        await ensureOdooConfig();
-        return [CONFIG_PATH];
-    },
+    defaultValues: [CONFIG_PATH],
     help: [
-        "Path to an alternate configuration file. Defaults to this worktree's own odoo.conf (created with sensible defaults on first use if missing)",
+        "Path to an alternate configuration file. Defaults to this worktree's own odoo.conf",
     ],
 });
 

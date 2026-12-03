@@ -1,5 +1,5 @@
 import { access, mkdir, readdir, readFile, stat, writeFile } from "fs/promises";
-import { join } from "path";
+import { basename, join } from "path";
 import { Command } from "./command";
 import {
     ADDON_PACKS,
@@ -488,27 +488,7 @@ export async function getConfigValue(key: string) {
     return (await readOdooConfig()).get(key);
 }
 
-/**
- * Creates this worktree's `odoo.conf` with the defaults odoo-cli used to hardcode, if it doesn't
- * exist yet. Never overwrites an existing file, so manual customizations (e.g. a custom db_name)
- * are preserved.
- */
-export async function ensureOdooConfig() {
-    if (await fileExists(CONFIG_PATH)) {
-        return;
-    }
-    const content = [
-        "[options]",
-        `db_name = ${await getOdooVersion()}`,
-        `addons_path = ${Object.values(ADDON_PATHS).join(",")}`,
-        `http_port = ${DEFAULT_HTTP_PORT}`,
-        "dev_mode = all",
-        "",
-    ].join("\n");
-    await writeFile(CONFIG_PATH, content, "utf-8");
-}
-
-/** The database name(s) that will actually be used: given `-d`, else odoo.conf's `db_name`, else the version. */
+/** The database name(s) that will actually be used: given `-d`, else odoo.conf's `db_name`, else the worktree name. */
 export async function getEffectiveDatabase(command: Command) {
     const values = command.getOptionValues("database");
     if (values.length) {
@@ -521,7 +501,7 @@ export async function getEffectiveDatabase(command: Command) {
             .map((value) => value.trim())
             .filter(Boolean);
     }
-    return [await getOdooVersion()];
+    return [basename(COMMUNITY_PATH)];
 }
 
 /** The HTTP port that will actually be used: given `-p`, else odoo.conf's `http_port`, else the default. */
