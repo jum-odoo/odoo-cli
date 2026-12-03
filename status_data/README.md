@@ -83,7 +83,7 @@ Runbot's API is documented in the runbot repository (`runbot/documentation/api.m
 mergebot has no API: its PR page follows a fixed template (`runbot_merge/views/templates.xml`)
 whose first info block reads `Blocked`/`Ready`/`Staged`/`Merged`/`Closed`/`Error`, and whose
 "Review" item has class `ok`/`fail` while blocked. If that template changes, parsing silently
-degrades to "unknown" (`open` pill), it never breaks a refresh.
+degrades to "unknown" (shown as open), it never breaks a refresh.
 
 **Forward ports**: when a refresh finds an entry closed and its branch ends with `-fw`, the
 open PRs of its chain are added to the same column (`Store._addForwardPorts`). Enterprise PRs
@@ -96,6 +96,13 @@ enterprise counterpart is found when adding by branch.
 where the page parses HTML. GitHub already sanitizes it, and `setHTML` sanitizes it again
 (scripts, event handlers...), whatever its origin. Commit messages are plain text on GitHub
 and are shown as such. URLs used in `href`s go through `safeUrl` (`https:` only).
+
+## Card status
+
+The dot before a card's title is the status of the pair: the least advanced status of its PRs
+(`STATUS_ORDER` in `main.js`: error, draft, open, r+, staged, closed, merged), each PR's status
+being its GitHub state refined by its mergebot state. The color identifies it at a glance; the
+dot's tooltip spells out each PR's status, and it links to the mergebot page.
 
 ## Refreshing
 

@@ -276,7 +276,7 @@ main {
 .pull-requests {
     display: grid;
     gap: 0.25rem 0.75rem;
-    grid-template-columns: auto auto auto auto 1fr;
+    grid-template-columns: auto auto auto 1fr;
 }
 
 .pull-request {
@@ -297,43 +297,38 @@ main {
     }
 }
 
-.state {
-    border-radius: 1em;
-    color: inherit;
-    font-size: 0.8em;
-    padding: 0 0.5em;
-    text-align: center;
-    text-decoration: none;
+/* Plain status dot before the card title; the status itself is in its title */
+.status-dot {
+    align-self: center;
+    border: 2px solid transparent;
+    border-radius: 50%;
+    box-sizing: border-box;
+    flex-shrink: 0;
+    height: 0.75rem;
+    width: 0.75rem;
 
     &.open {
-        background: color-mix(in srgb, var(--success) 20%, transparent);
+        background: var(--success);
+    }
+    &.draft {
+        border-color: var(--muted);
     }
     &.approved {
-        background: color-mix(in srgb, #8e5bd6 22%, transparent);
-        color: light-dark(#5b2f9e, #d2b8f5);
-        font-weight: 600;
+        background: #a371f7;
     }
     &.staged {
-        background: color-mix(in srgb, #2f7fd6 22%, transparent);
-        color: light-dark(#1d5aa0, #a9cdf5);
-        font-weight: 600;
+        background: #388bfd;
     }
     &.error {
         background: var(--danger);
-        color: white;
-        font-weight: 600;
-    }
-    &.draft {
-        background: color-mix(in srgb, var(--muted) 20%, transparent);
     }
     &.merged {
-        background: color-mix(in srgb, var(--accent) 25%, transparent);
+        background: var(--accent);
     }
     &.closed {
-        background: color-mix(in srgb, var(--danger) 20%, transparent);
+        background: var(--muted);
     }
 }
-
 .messages {
     white-space: nowrap;
 

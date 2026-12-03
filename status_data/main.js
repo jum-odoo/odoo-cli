@@ -100,6 +100,10 @@ const MERGEBOT_LABELS = { error: "error", staged: "staged" };
 const REFRESH_INTERVAL = 5 * 60_000;
 const REPO_LABELS = { "odoo/enterprise": "ENT", "odoo/odoo": "COM" };
 const STATE_LABELS = { CLOSED: "closed", MERGED: "merged", OPEN: "open" };
+/** Status labels that aren't valid CSS class names */
+const STATUS_CLASSES = { "r+": "approved" };
+/** From least to most advanced: a pair shows the least advanced status of its PRs. */
+const STATUS_ORDER = ["error", "draft", "open", "r+", "staged", "closed", "merged"];
 
 /**
  * @param {Entry} entry
@@ -116,6 +120,22 @@ function getEntry(entryId) {
 }
 
 /**
+ * Status of an entry: the least advanced status of its PRs (see `STATUS_ORDER`).
+ *
+ * @param {Entry} entry
+ */
+function getEntryStatus(entry) {
+    const statuses = entry.pullRequests.map(getPullRequestStatus);
+    return statuses.reduce(
+        (least, status) =>
+            STATUS_ORDER.indexOf(status.label) < STATUS_ORDER.indexOf(least.label)
+                ? status
+                : least,
+        statuses[0]
+    );
+}
+
+/**
  * Latest PR creation or message date of an entry, as an ISO string. Entries saved before that
  * date was tracked fall back to GitHub's `updatedAt` until their next refresh.
  *
@@ -127,11 +147,12 @@ function getLastActivity(entry) {
 }
 
 /**
- * Label of the state pill of a PR: its GitHub state, refined by its mergebot state while open.
+ * Status of a PR: its GitHub state, refined by its mergebot state while open.
  *
  * @param {PullRequest} pr
+ * @returns {{ label: string, title: string }}
  */
-function getPullRequestState(pr) {
+function getPullRequestStatus(pr) {
     if (pr.state !== "OPEN") {
         return { label: STATE_LABELS[pr.state], title: "" };
     }
@@ -406,6 +427,7 @@ function renderEntry(entry) {
         h(
             "div",
             { class: "entry-header" },
+            renderStatus(entry),
             h(
                 "span",
                 { class: "title", title: entry.pullRequests[0]?.title || entry.branch },
@@ -498,7 +520,6 @@ function renderLastActivity(entry) {
  */
 function renderPullRequest(pr) {
     const unread = getUnreadCount(pr);
-    const { label, title } = getPullRequestState(pr);
     return h(
         "div",
         { class: "pull-request" },
@@ -512,16 +533,6 @@ function renderPullRequest(pr) {
                 title: pr.title,
             },
             `#${pr.number}`
-        ),
-        h(
-            safeUrl(pr.mergebot?.url) ? "a" : "span",
-            {
-                class: `state ${label === "r+" ? "approved" : label}`,
-                href: safeUrl(pr.mergebot?.url),
-                target: "_blank",
-                title,
-            },
-            label
         ),
         h(
             "span",
@@ -552,6 +563,31 @@ function renderRefreshTimer() {
         text = `refreshed ${minutes ? `${minutes}m ` : ""}${seconds % 60}s ago`;
     }
     refreshTimer.textContent = text;
+}
+
+/**
+ * @param {Entry} entry
+ */
+function renderStatus(entry) {
+    const status = getEntryStatus(entry);
+    if (!status) {
+        return null;
+    }
+    const title = entry.pullRequests
+        .map((pr) => {
+            const { label, title } = getPullRequestStatus(pr);
+            return `${REPO_LABELS[pr.repo] || pr.repo} #${pr.number}: ${label}${
+                title ? ` (${title})` : ""
+            }`;
+        })
+        .join("\n");
+    const url = safeUrl(entry.pullRequests[0].mergebot?.url);
+    return h(url ? "a" : "span", {
+        class: `status-dot ${STATUS_CLASSES[status.label] || status.label}`,
+        href: url,
+        target: "_blank",
+        title,
+    });
 }
 
 /**
