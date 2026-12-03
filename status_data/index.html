@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <link rel="icon" href="./favicon.svg" />
+        <link rel="stylesheet" href="./style.css" />
+        <script src="./main.js" type="module"></script>
+        <title>PR status</title>
+    </head>
+    <body>
+        <header>
+            <h1>Pull requests</h1>
+            <span class="muted" id="refresh-timer"></span>
+            <button
+                type="button"
+                data-action="refresh-all"
+                title="Refresh all open PRs (done automatically every 5 minutes)"
+            >
+                ⟳ Refresh
+            </button>
+        </header>
+        <main>
+            <div class="board" id="board"></div>
+        </main>
+        <aside id="details"></aside>
+        <dialog id="add-dialog">
+            <form method="dialog">
+                <h2></h2>
+                <label>
+                    Pull request URL or branch name
+                    <input
+                        name="query"
+                        required
+                        autocomplete="off"
+                        placeholder="https://github.com/odoo/odoo/pull/123456 or master-my-feature-abc"
+                    />
+                </label>
+                <p class="error" hidden></p>
+                <menu>
+                    <button type="button" data-action="close-add-dialog">Cancel</button>
+                    <button type="submit" class="primary">Add</button>
+                </menu>
+            </form>
+        </dialog>
+    </body>
+</html>

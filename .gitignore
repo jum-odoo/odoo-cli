@@ -2,6 +2,7 @@
 
 memory_data/log_data.js
 memory_data/data_sources.ini
+status_data/subscriptions.json
 temp
 
 # Logs
