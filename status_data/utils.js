@@ -3,6 +3,7 @@
  */
 
 export const CHECK_ICONS = { failure: "✗", neutral: "–", pending: "●", success: "✓" };
+export const REPO_LABELS = { "odoo/enterprise": "ENT", "odoo/odoo": "COM" };
 
 /** @type {[Intl.RelativeTimeFormatUnit, number][]} unit sizes in seconds, largest first */
 const RELATIVE_TIME_UNITS = [
@@ -31,6 +32,15 @@ export async function api(method, path, body) {
         throw new Error(result?.error || response.statusText);
     }
     return result;
+}
+
+/**
+ * Identifies a PR across repositories, e.g. "odoo/odoo#123456".
+ *
+ * @param {{ number: number, repo: string }} pr
+ */
+export function getKey(pr) {
+    return `${pr.repo}#${pr.number}`;
 }
 
 /**

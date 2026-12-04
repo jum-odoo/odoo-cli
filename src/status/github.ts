@@ -1,7 +1,7 @@
 import { execFile } from "child_process";
 import { LocalError } from "../constants";
 import { HIGHLIGHT, logger } from "../logger";
-import { fetchMergebotStatus, fetchRunbotChecks, type MergebotStatus } from "./runbot";
+import { fetchMergebotPage, fetchRunbotChecks, type MergebotStatus } from "./runbot";
 
 export interface Check {
     description?: string;
@@ -98,7 +98,6 @@ export type CheckState = "failure" | "neutral" | "pending" | "success";
 
 export type PullRequestState = "CLOSED" | "MERGED" | "OPEN";
 
-export const FORWARD_PORT_SUFFIX = "-fw";
 /** Repositories whose PRs are paired by branch name, in display order. */
 export const REPOSITORIES = ["odoo/odoo", "odoo/enterprise"];
 
@@ -168,19 +167,20 @@ const PR_FIELDS = [
 ].join(",");
 /** `[owner:]branch`, as GitHub displays a PR's head. */
 const RE_BRANCH = /^(?:[\w.-]+:)?(?<branch>[\w./-]+)$/;
-/** Captures `<owner>/<repo>#<number>` from a "Forward-Port-Of:" line. */
-const RE_FORWARD_PORT_OF = /^Forward-Port-Of: ([\w.-]+\/[\w.-]+#\d+)\s*$/gm;
 const RE_PR_URL = /github\.com\/(?<repo>[\w.-]+\/[\w.-]+)\/pull\/(?<number>\d+)/;
 
 /**
  * @param {string} repo
  * @param {number} number
- * @param {number} [readMessages] defaults to the current message count
+ * @param {object} [options]
+ * @param {MergebotStatus | null} [options.mergebot] already known mergebot status, not to
+ *  fetch it again
+ * @param {number} [options.readMessages] defaults to the current message count
  */
 export async function fetchPullRequest(
     repo: string,
     number: number,
-    readMessages?: number
+    { mergebot, readMessages }: { mergebot?: MergebotStatus | null; readMessages?: number } = {}
 ): Promise<PullRequest> {
     const raw = await gh<RawPullRequest>([
         "pr",
@@ -192,9 +192,13 @@ export async function fetchPullRequest(
         PR_FIELDS,
     ]);
     const isOpen = raw.state === "OPEN";
-    const [runbotChecks, mergebot] = await Promise.all([
+    const [runbotChecks, mergebotStatus] = await Promise.all([
         isOpen ? fetchRunbotChecks(repo, raw.headRefOid) : [],
-        isOpen ? fetchMergebotStatus(repo, number) : null,
+        !isOpen
+            ? null
+            : mergebot !== undefined
+              ? mergebot
+              : fetchMergebotPage(repo, number).then((page) => page?.status ?? null),
     ]);
     const messages = raw.comments.length + raw.reviews.length;
     const dates = [
@@ -210,7 +214,7 @@ export async function fetchPullRequest(
         headRef: raw.headRefName,
         isDraft: raw.isDraft,
         lastActivityAt: dates.filter(Boolean).sort().at(-1)!,
-        mergebot,
+        mergebot: mergebotStatus,
         messages,
         number: raw.number,
         readMessages: readMessages ?? messages,
@@ -348,60 +352,6 @@ export async function fetchPullRequestDetails(repo: string, number: number) {
         title: raw.title,
         url: raw.url,
     } satisfies PullRequestDetails;
-}
-
-/**
- * Finds the open PRs continuing the forward-port chain of a PR: all PRs of a chain carry
- * a "Forward-Port-Of: <source PR>" line in their description.
- *
- * @param {string} repo
- * @param {number} number
- * @returns {Promise<string[]>} head branches of the open forward-port PRs of the chain
- */
-export async function findForwardPortBranches(repo: string, number: number) {
-    const { body } = await gh<{ body: string }>([
-        "pr",
-        "view",
-        String(number),
-        "-R",
-        repo,
-        "--json",
-        "body",
-    ]);
-    const sources = new Set(Array.from(body.matchAll(RE_FORWARD_PORT_OF), (m) => m[1]));
-    const branches = new Set<string>();
-    for (const source of sources) {
-        const results = await gh<{ number: number }[]>([
-            "search",
-            "prs",
-            `"Forward-Port-Of: ${source}"`,
-            "--match",
-            "body",
-            "--repo",
-            repo,
-            "--state",
-            "open",
-            "--json",
-            "number",
-        ]);
-        await Promise.all(
-            results.map(async (result) => {
-                const { headRefName } = await gh<{ headRefName: string }>([
-                    "pr",
-                    "view",
-                    String(result.number),
-                    "-R",
-                    repo,
-                    "--json",
-                    "headRefName",
-                ]);
-                if (headRefName.endsWith(FORWARD_PORT_SUFFIX)) {
-                    branches.add(headRefName);
-                }
-            })
-        );
-    }
-    return [...branches];
 }
 
 /**

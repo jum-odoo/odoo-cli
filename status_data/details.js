@@ -5,6 +5,7 @@
  *
  * @typedef {import("./main.js").Entry} Entry
  * @typedef {import("./main.js").PullRequest} PullRequest
+ * @typedef {import("./main.js").Version} Version
  *
  * @typedef {{
  *  additions: number;
@@ -46,7 +47,16 @@
  */
 
 import { cacheGet, cacheSet } from "./cache.js";
-import { api, CHECK_ICONS, formatRelativeDate, h, renderHtml, safeUrl } from "./utils.js";
+import {
+    api,
+    CHECK_ICONS,
+    formatRelativeDate,
+    getKey,
+    h,
+    REPO_LABELS,
+    renderHtml,
+    safeUrl,
+} from "./utils.js";
 
 /**
  * Handlers of clicks on `[data-details-action]` elements of the panel.
@@ -57,7 +67,7 @@ const ACTIONS = {
     close: () => closeDetails(),
     refresh: () => load(getPullRequest(), true),
     "select-pr": (target) => {
-        state.repo = target.dataset.repo;
+        state.key = target.dataset.key;
         render();
     },
     "select-tab": (target) => {
@@ -66,7 +76,7 @@ const ACTIONS = {
         if (state.tab === "conversation") {
             document.dispatchEvent(
                 new CustomEvent("details:conversation-opened", {
-                    detail: { entryId: state.entry.id },
+                    detail: { entryId: state.entry.id, key: getKey(getPullRequest()) },
                 })
             );
         }
@@ -115,25 +125,33 @@ function getContent(details, pr) {
 }
 
 /**
- * @param {PullRequest} pr
+ * PR shown by default: the first open one, i.e. of the least advanced version of the chain,
+ * else the last one.
+ *
+ * @param {Entry} entry
  */
-function getKey(pr) {
-    return `${pr.repo}#${pr.number}`;
+function getDefaultPullRequest(entry) {
+    const prs = entry.versions.flatMap((version) => version.pullRequests);
+    return prs.find((pr) => pr.state === "OPEN") || prs.at(-1);
 }
 
 /**
  * @returns {PullRequest | undefined}
  */
 function getPullRequest() {
-    const prs = state.entry?.pullRequests || [];
-    return prs.find((pr) => pr.repo === state.repo) || prs[0];
+    if (!state.entry) {
+        return undefined;
+    }
+    const prs = state.entry.versions.flatMap((version) => version.pullRequests);
+    return prs.find((pr) => getKey(pr) === state.key) || getDefaultPullRequest(state.entry);
 }
 
 /**
  * @param {string} entryId
+ * @param {string} [key] also requires the shown PR to be this one
  */
-export function isDetailsOpen(entryId) {
-    return state.entry?.id === entryId;
+export function isDetailsOpen(entryId, key) {
+    return state.entry?.id === entryId && (!key || getKey(getPullRequest()) === key);
 }
 
 /**
@@ -180,11 +198,16 @@ async function load(pr, force = false) {
 
 /**
  * @param {Entry} entry
+ * @param {string} [key] key of the PR to show (see `getKey`), defaults to the one shown if
+ *  the entry was already open, else to `getDefaultPullRequest`
  */
-export function openDetails(entry) {
+export function openDetails(entry, key) {
     if (state.entry?.id !== entry.id) {
-        state.repo = entry.pullRequests[0]?.repo;
+        state.key = undefined;
         state.tab = "overview";
+    }
+    if (key) {
+        state.key = key;
     }
     state.entry = entry;
     render();
@@ -349,7 +372,8 @@ function renderFiles(details, pr) {
  * @param {DetailsState} current
  */
 function renderHeader(pr, { details, error, loading }) {
-    const prs = state.entry.pullRequests;
+    const versions = state.entry.versions.filter((version) => version.pullRequests.length);
+    const version = versions.find((version) => version.pullRequests.includes(pr));
     const loaded = Boolean(details);
     return h(
         "header",
@@ -357,23 +381,49 @@ function renderHeader(pr, { details, error, loading }) {
         h(
             "div",
             { class: "details-toolbar" },
-            prs.length > 1 &&
-                h(
-                    "nav",
-                    { class: "tabs" },
-                    prs.map((other) =>
-                        h(
-                            "button",
-                            {
-                                type: "button",
-                                class: other === pr ? "active" : null,
-                                "data-details-action": "select-pr",
-                                "data-repo": other.repo,
-                            },
-                            `${other.repo} #${other.number}`
+            h(
+                "div",
+                { class: "details-navs" },
+                versions.length > 1 &&
+                    h(
+                        "nav",
+                        { class: "tabs" },
+                        versions.map((other) => {
+                            // Same repository as the shown PR if possible
+                            const target =
+                                other.pullRequests.find(({ repo }) => repo === pr.repo) ||
+                                other.pullRequests[0];
+                            return h(
+                                "button",
+                                {
+                                    type: "button",
+                                    class: other === version ? "active" : null,
+                                    "data-details-action": "select-pr",
+                                    "data-key": getKey(target),
+                                    title: other.branch,
+                                },
+                                other.target
+                            );
+                        })
+                    ),
+                version?.pullRequests.length > 1 &&
+                    h(
+                        "nav",
+                        { class: "tabs" },
+                        version.pullRequests.map((other) =>
+                            h(
+                                "button",
+                                {
+                                    type: "button",
+                                    class: other === pr ? "active" : null,
+                                    "data-details-action": "select-pr",
+                                    "data-key": getKey(other),
+                                },
+                                `${REPO_LABELS[other.repo] || other.repo} #${other.number}`
+                            )
                         )
                     )
-                ),
+            ),
             h(
                 "span",
                 { class: "actions" },
@@ -405,7 +455,7 @@ function renderHeader(pr, { details, error, loading }) {
         h(
             "div",
             { class: "details-meta muted" },
-            h("span", {}, `${pr.repo} #${pr.number}`),
+            h("span", {}, `${pr.repo} #${pr.number} → ${pr.baseRef}`),
             loaded && h("span", {}, `by ${details.author}`),
             loaded && renderDiffStat(details.additions, details.deletions),
             loaded && h("span", {}, `${details.changedFiles} files`)
@@ -499,8 +549,8 @@ const panel = document.getElementById("details");
 const state = {
     /** @type {Entry | null} */
     entry: null,
-    /** @type {string | undefined} */
-    repo: undefined,
+    /** @type {string | undefined} key of the shown PR (see `getKey`) */
+    key: undefined,
     tab: "overview",
 };
 

@@ -40,10 +40,14 @@ browser (status_data/*.js)  ──HTTP/JSON──▶  Bun server (src/commands/s
 
 ### Entries
 
-An entry (a card) is a **branch name** with its PRs in `odoo/odoo` and/or `odoo/enterprise`
-(`REPOSITORIES`): Runbot and the mergebot pair community/enterprise PRs the same way. Adding a
-PR URL resolves its branch, then looks for the latest PR of that branch in each repository;
-a counterpart opened later is picked up on refresh.
+An entry (a card) is a **forward-port chain**: a list of versions, one per target branch from
+the one the chain started from, each being a branch name with its PRs in `odoo/odoo` and/or
+`odoo/enterprise` (`REPOSITORIES`). Adding a PR URL resolves its branch, then the latest PR of
+that branch, whose mergebot page lists the whole chain (see "Forward ports"). A PR targeting
+master has a single version, shown as before chains existed: its statuses on the card itself.
+Otherwise each version is a row with its own statuses (status dot, merged checks of its PRs,
+Runbot bundle), followed by the targets it isn't forward-ported to yet. Clicking a row opens
+its PRs in the detail panel.
 
 Entries live in `subscriptions.json` (gitignored), the **single source of truth**: rewritten
 whole on every change, writes serialized (`Store.save`). It stays on the server, rather than in
@@ -55,8 +59,15 @@ the browser, because:
   sent the list on each call;
 - a JSON file can be read, backed up and fixed by hand.
 
-Closed/merged entries (all PRs closed or merged) are frozen: never fetched again, kept greyed
-out in their column until removed (no confirmation needed for those).
+Closed/merged entries (all PRs closed or merged) are greyed out in their column until removed
+(no confirmation needed for those). They are frozen (`done`: never fetched again) once their
+chain can't go further: its last PR targets master, or was closed rather than merged. A chain
+merged before reaching master (e.g. `fw=` limit) is never frozen, as the mergebot doesn't tell:
+refreshing it only costs a mergebot page.
+
+Entries saved before chains existed are migrated on load (a single version), and refreshed
+once even if closed. An entry whose chain holds PRs of other entries (e.g. forward ports
+added on their own) absorbs them on refresh (`removed` in the refresh response).
 
 ### Detail panel cache
 
@@ -76,7 +87,7 @@ Each piece of information comes from the most authoritative source available:
 | Checks | Runbot `GET /runbot/api/commit/<head sha>`, GitHub's `statusCheckRollup` as fallback | Runbot has statuses before they are sent to GitHub, with descriptions. |
 | Branch CI summary ("runbot" pill) | Runbot `GET /runbot/api/bundle/<branch>` | State of the last batch across all builds of the bundle. |
 | Approval ("r+"), staged, error | Mergebot PR page (`mergebot.odoo.com/<repo>/pull/<n>`) | The mergebot is the only one knowing; parsing `@robodoo r+` comments is wrong (ignores `r-` by others, rights, resets...). |
-| Next forward ports | `Forward-Port-Of: <source>` trailer in PR descriptions, via `gh search prs` | Written by the forward-port bot on every PR of a chain. |
+| Forward-port chain, merged vs closed | Batch table of the mergebot PR page | Lists every PR of the chain per target and repository, from any PR of it, including future targets; GitHub shows merged Odoo PRs as closed. |
 | Markdown | GitHub's `bodyHTML` | Renders exactly as on GitHub (mentions, `#123` links...). |
 
 Runbot's API is documented in the runbot repository (`runbot/documentation/api.md`). The
@@ -85,10 +96,14 @@ whose first info block reads `Blocked`/`Ready`/`Staged`/`Merged`/`Closed`/`Error
 "Review" item has class `ok`/`fail` while blocked. If that template changes, parsing silently
 degrades to "unknown" (shown as open), it never breaks a refresh.
 
-**Forward ports**: when a refresh finds an entry closed and its branch ends with `-fw`, the
-open PRs of its chain are added to the same column (`Store._addForwardPorts`). Enterprise PRs
-don't carry the trailer, but community and enterprise PRs share their branch, so the
-enterprise counterpart is found when adding by branch.
+**Forward ports**: below that block, the mergebot PR page has a batch table
+(`dashboard-table` template): one row per target branch, oldest first, one column per
+repository, each cell holding the PRs of that target and repository with their state as
+tooltip ("merged at ...", "opened, ..."). Any PR of a chain gives the whole chain, so a refresh
+reads the page of the latest open PR only (`getSeed`), fetching through `gh` only the PRs
+still open or new. Rows without PRs are targets not forward-ported to yet. If the page can't
+be fetched or has no table, the known versions are refreshed as they are, and open versions
+look for a missing counterpart by branch name (`gh pr list --head`).
 
 ## Rendering GitHub HTML
 
@@ -99,10 +114,14 @@ and are shown as such. URLs used in `href`s go through `safeUrl` (`https:` only)
 
 ## Card status
 
-The dot before a card's title is the status of the pair: the least advanced status of its PRs
-(`STATUS_ORDER` in `main.js`: error, draft, open, r+, staged, closed, merged), each PR's status
-being its GitHub state refined by its mergebot state. The color identifies it at a glance; the
-dot's tooltip spells out each PR's status, and it links to the mergebot page.
+The status dot of a version (before the card's title for a single version, at the end of its
+row in a chain) is the least advanced status of its PRs (`STATUS_ORDER` in `main.js`: error,
+draft, open, r+, staged, closed, merged), each PR's status being its GitHub state refined by
+its mergebot state. The color identifies it at a glance; the dot's tooltip spells out each
+PR's status, and it links to the mergebot page. Statuses are per version rather than per
+repository: community and enterprise PRs of a version normally share them. Their checks are
+merged into one list, a check whose state differs between them being listed once per
+repository.
 
 ## Refreshing
 
@@ -110,8 +129,9 @@ dot's tooltip spells out each PR's status, and it links to the mergebot page.
   independently (`POST /api/entries/:id/refresh`), so cards update as their data comes.
 - A card being refreshed shows a spinner; a failed refresh keeps the last data and shows
   "⚠ refresh failed" (error on hover).
-- Unread messages: count of comments + reviews minus the count when last read. Reading
-  happens when the PR link is clicked or the "Conversation" tab is opened.
+- Unread messages: count of comments + reviews minus the count when last read, per PR. Reading
+  happens when the PR link is clicked or the "Conversation" tab is opened. PRs joining an entry
+  on refresh (new forward ports, counterparts) start unread if open.
 
 ## Limitations
 

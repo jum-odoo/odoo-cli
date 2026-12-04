@@ -42,7 +42,10 @@ function getRoutes(store: Store): Record<string, RouteHandler> {
             }
             return store.add(query.trim(), column);
         },
-        "POST /api/entries/:id/read": ({ id }) => store.markRead(id),
+        "POST /api/entries/:id/read": async ({ id }, request) => {
+            const { key } = (await request.json().catch(() => ({}))) as { key?: string };
+            return store.markRead(id, key);
+        },
         "POST /api/entries/:id/refresh": ({ id }) => store.refresh(id),
     };
 }

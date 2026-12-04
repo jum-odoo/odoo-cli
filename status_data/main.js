@@ -1,5 +1,13 @@
 import { closeDetails, isDetailsOpen, openDetails, updateDetails } from "./details.js";
-import { api, CHECK_ICONS, formatRelativeDate, h, safeUrl } from "./utils.js";
+import {
+    api,
+    CHECK_ICONS,
+    formatRelativeDate,
+    getKey,
+    h,
+    REPO_LABELS,
+    safeUrl,
+} from "./utils.js";
 
 /**
  * @typedef {"failure" | "neutral" | "pending" | "success"} CheckState
@@ -10,12 +18,19 @@ import { api, CHECK_ICONS, formatRelativeDate, h, safeUrl } from "./utils.js";
  *  addedAt: string;
  *  branch: string;
  *  column: string;
+ *  done: boolean;
  *  error?: string;
  *  id: string;
- *  pullRequests: PullRequest[];
  *  refreshedAt: string;
- *  runbot?: { state: CheckState, url: string } | null;
+ *  versions: Version[];
  * }} Entry
+ *
+ * @typedef {{
+ *  branch: string;
+ *  pullRequests: PullRequest[];
+ *  runbot: { state: CheckState, url: string } | null;
+ *  target: string;
+ * }} Version
  *
  * @typedef {{
  *  baseRef: string;
@@ -76,7 +91,7 @@ const ACTIONS = {
         setAddError(null);
         addDialog.showModal();
     },
-    "open-pr": (entryId) => markRead(entryId),
+    "open-pr": (entryId, target) => markRead(entryId, target.dataset.key),
     "refresh-all": () => refreshAll(),
 };
 /**
@@ -97,8 +112,8 @@ const COLUMNS = [
 ];
 /** Mergebot states shown instead of "open"/"r+" (they imply "r+") */
 const MERGEBOT_LABELS = { error: "error", staged: "staged" };
+const MERGEBOT_URL = "https://mergebot.odoo.com";
 const REFRESH_INTERVAL = 5 * 60_000;
-const REPO_LABELS = { "odoo/enterprise": "ENT", "odoo/odoo": "COM" };
 const STATE_LABELS = { CLOSED: "closed", MERGED: "merged", OPEN: "open" };
 /** Status labels that aren't valid CSS class names */
 const STATUS_CLASSES = { "r+": "approved" };
@@ -106,10 +121,38 @@ const STATUS_CLASSES = { "r+": "approved" };
 const STATUS_ORDER = ["error", "draft", "open", "r+", "staged", "closed", "merged"];
 
 /**
+ * Target of the first version: the base branch of the whole chain.
+ *
  * @param {Entry} entry
  */
 function getBaseBranch(entry) {
-    return entry.pullRequests[0]?.baseRef || "";
+    return entry.versions[0]?.target || "";
+}
+
+/**
+ * Checks of several PRs, as one list: a check with the same state in all of them is listed
+ * once, others once per PR, prefixed with its repository.
+ *
+ * @param {PullRequest[]} prs
+ * @returns {Check[]}
+ */
+function getChecks(prs) {
+    /** @type {Map<string, { check: Check, pr: PullRequest }[]>} */
+    const byName = new Map();
+    for (const pr of prs) {
+        for (const check of pr.checks) {
+            byName.set(check.name, [...(byName.get(check.name) || []), { check, pr }]);
+        }
+    }
+    return [...byName.values()].flatMap((items) => {
+        if (items.every(({ check }) => check.state === items[0].check.state)) {
+            return [items[0].check];
+        }
+        return items.map(({ check, pr }) => ({
+            ...check,
+            name: `${REPO_LABELS[pr.repo] || pr.repo} ${check.name}`,
+        }));
+    });
 }
 
 /**
@@ -120,12 +163,19 @@ function getEntry(entryId) {
 }
 
 /**
- * Status of an entry: the least advanced status of its PRs (see `STATUS_ORDER`).
- *
  * @param {Entry} entry
  */
-function getEntryStatus(entry) {
-    const statuses = entry.pullRequests.map(getPullRequestStatus);
+function getPullRequests(entry) {
+    return entry.versions.flatMap((version) => version.pullRequests);
+}
+
+/**
+ * Status of a set of PRs: the least advanced status among them (see `STATUS_ORDER`).
+ *
+ * @param {PullRequest[]} prs
+ */
+function getStatus(prs) {
+    const statuses = prs.map(getPullRequestStatus);
     return statuses.reduce(
         (least, status) =>
             STATUS_ORDER.indexOf(status.label) < STATUS_ORDER.indexOf(least.label)
@@ -142,7 +192,7 @@ function getEntryStatus(entry) {
  * @param {Entry} entry
  */
 function getLastActivity(entry) {
-    const dates = entry.pullRequests.map((pr) => pr.lastActivityAt || pr.updatedAt);
+    const dates = getPullRequests(entry).map((pr) => pr.lastActivityAt || pr.updatedAt);
     return dates.filter(Boolean).sort().at(-1) || "";
 }
 
@@ -181,6 +231,13 @@ function getUnreadCount(pr) {
 /**
  * @param {Entry} entry
  */
+function getTitle(entry) {
+    return getPullRequests(entry)[0]?.title || entry.branch;
+}
+
+/**
+ * @param {Entry} entry
+ */
 function hasBasePrefix(entry) {
     const base = getBaseBranch(entry);
     return !base || entry.branch.startsWith(`${base}-`);
@@ -190,7 +247,7 @@ function hasBasePrefix(entry) {
  * @param {Entry} entry
  */
 function isClosed(entry) {
-    return entry.pullRequests.every((pr) => pr.state !== "OPEN");
+    return getPullRequests(entry).every((pr) => pr.state !== "OPEN");
 }
 
 /**
@@ -200,7 +257,7 @@ function isClosed(entry) {
  * @param {Entry} entry
  */
 function isReadyForReview(entry) {
-    const openPrs = entry.pullRequests.filter((pr) => pr.state === "OPEN");
+    const openPrs = getPullRequests(entry).filter((pr) => pr.state === "OPEN");
     return (
         openPrs.length > 0 &&
         openPrs.every(
@@ -215,10 +272,14 @@ function isReadyForReview(entry) {
 
 /**
  * @param {string} entryId
+ * @param {string} key of the PR to mark as read (see `getKey`)
  */
-async function markRead(entryId) {
-    if (getEntry(entryId)?.pullRequests.some(getUnreadCount)) {
-        updateEntry(await api("POST", `/entries/${entryId}/read`));
+async function markRead(entryId, key) {
+    const pr = getPullRequests(getEntry(entryId) || { versions: [] }).find(
+        (pr) => getKey(pr) === key
+    );
+    if (pr && getUnreadCount(pr)) {
+        updateEntry(await api("POST", `/entries/${entryId}/read`, { key }));
     }
 }
 
@@ -247,10 +308,15 @@ async function refresh(entryId) {
     loadingIds.add(entryId);
     render();
     try {
-        /** @type {Entry[]} the entry, followed by forward ports it brought in */
-        const updatedEntries = await api("POST", `/entries/${entryId}/refresh`);
-        for (const entry of updatedEntries) {
-            updateEntry(entry);
+        /** @type {{ entry: Entry | null, removed: string[] }} */
+        const result = await api("POST", `/entries/${entryId}/refresh`);
+        const removedIds = result.entry ? result.removed : [entryId];
+        entries = entries.filter((entry) => !removedIds.includes(entry.id));
+        if (removedIds.some((id) => isDetailsOpen(id))) {
+            closeDetails();
+        }
+        if (result.entry) {
+            updateEntry(result.entry);
         }
     } finally {
         loadingIds.delete(entryId);
@@ -262,7 +328,7 @@ async function refreshAll() {
     refreshing = true;
     renderRefreshTimer();
     try {
-        await Promise.all(entries.filter((entry) => !isClosed(entry)).map((e) => refresh(e.id)));
+        await Promise.all(entries.filter((entry) => !entry.done).map((e) => refresh(e.id)));
     } finally {
         lastRefreshAt = Date.now();
         refreshing = false;
@@ -406,10 +472,14 @@ function renderColumn(column, columnEntries) {
 }
 
 /**
+ * A single version (a PR targeting master, or not handled by the mergebot) shows its statuses
+ * on the card itself; a forward-port chain shows them on each version.
+ *
  * @param {Entry} entry
  */
 function renderEntry(entry) {
     const closed = isClosed(entry);
+    const single = entry.versions.length === 1 ? entry.versions[0] : null;
     return h(
         "li",
         {
@@ -421,18 +491,14 @@ function renderEntry(entry) {
             ]
                 .filter(Boolean)
                 .join(" "),
-            title: closed ? "Closed or merged: no longer refreshed" : null,
+            title: entry.done ? "Closed or merged: no longer refreshed" : null,
             "data-entry-id": entry.id,
         },
         h(
             "div",
             { class: "entry-header" },
-            renderStatus(entry),
-            h(
-                "span",
-                { class: "title", title: entry.pullRequests[0]?.title || entry.branch },
-                entry.pullRequests[0]?.title || entry.branch
-            ),
+            single && renderStatus(single.pullRequests),
+            h("span", { class: "title", title: getTitle(entry) }, getTitle(entry)),
             h(
                 "span",
                 { class: "actions" },
@@ -470,20 +536,18 @@ function renderEntry(entry) {
                 },
                 "⧉"
             ),
-            entry.runbot &&
-                h(
-                    "a",
-                    {
-                        class: `check ${entry.runbot.state}`,
-                        href: safeUrl(entry.runbot.url),
-                        target: "_blank",
-                        title: `Runbot bundle, last batch: ${entry.runbot.state}`,
-                    },
-                    `${CHECK_ICONS[entry.runbot.state]} runbot`
-                ),
+            single && h("span", { class: "checks" }, renderVersionChecks(entry, single)),
             entry.error && h("span", { class: "error", title: entry.error }, "⚠ refresh failed")
         ),
-        h("div", { class: "pull-requests" }, entry.pullRequests.map(renderPullRequest)),
+        single
+            ? h(
+                  "div",
+                  { class: "pull-requests" },
+                  single.pullRequests.map((pr) =>
+                      h("div", { class: "pull-request" }, renderPullRequest(pr))
+                  )
+              )
+            : renderVersions(entry),
         isReadyForReview(entry) &&
             h(
                 "div",
@@ -516,13 +580,13 @@ function renderLastActivity(entry) {
 }
 
 /**
+ * Repository, number and messages of a PR.
+ *
  * @param {PullRequest} pr
  */
 function renderPullRequest(pr) {
     const unread = getUnreadCount(pr);
-    return h(
-        "div",
-        { class: "pull-request" },
+    return [
         h("span", { class: "repo" }, REPO_LABELS[pr.repo] || pr.repo),
         h(
             "a",
@@ -530,6 +594,7 @@ function renderPullRequest(pr) {
                 href: safeUrl(pr.url),
                 target: "_blank",
                 "data-action": "open-pr",
+                "data-key": getKey(pr),
                 title: pr.title,
             },
             `#${pr.number}`
@@ -545,12 +610,7 @@ function renderPullRequest(pr) {
             `💬 ${pr.messages}`,
             unread > 0 && h("span", { class: "badge" }, `+${unread}`)
         ),
-        h(
-            "span",
-            { class: "checks" },
-            renderChecks(pr.checks, `${pr.repo.replace("/", "-")}-${pr.number}`)
-        )
-    );
+    ];
 }
 
 function renderRefreshTimer() {
@@ -566,14 +626,16 @@ function renderRefreshTimer() {
 }
 
 /**
- * @param {Entry} entry
+ * Status dot of a set of PRs, linking to the mergebot page of the first one.
+ *
+ * @param {PullRequest[]} prs
  */
-function renderStatus(entry) {
-    const status = getEntryStatus(entry);
+function renderStatus(prs) {
+    const status = getStatus(prs);
     if (!status) {
         return null;
     }
-    const title = entry.pullRequests
+    const title = prs
         .map((pr) => {
             const { label, title } = getPullRequestStatus(pr);
             return `${REPO_LABELS[pr.repo] || pr.repo} #${pr.number}: ${label}${
@@ -581,13 +643,95 @@ function renderStatus(entry) {
             }`;
         })
         .join("\n");
-    const url = safeUrl(entry.pullRequests[0].mergebot?.url);
+    const url = safeUrl(`${MERGEBOT_URL}/${prs[0].repo}/pull/${prs[0].number}`);
     return h(url ? "a" : "span", {
         class: `status-dot ${STATUS_CLASSES[status.label] || status.label}`,
         href: url,
         target: "_blank",
         title,
     });
+}
+
+/**
+ * Check pills of the PRs of a version, then the pill of its Runbot bundle, while it's open.
+ *
+ * @param {Entry} entry
+ * @param {Version} version
+ */
+function renderVersionChecks(entry, version) {
+    const open = version.pullRequests.some((pr) => pr.state === "OPEN");
+    return [
+        open && renderChecks(getChecks(version.pullRequests), `${entry.id}-${version.target}`),
+        open &&
+            version.runbot &&
+            h(
+                "a",
+                {
+                    class: `check ${version.runbot.state}`,
+                    href: safeUrl(version.runbot.url),
+                    target: "_blank",
+                    title: `Runbot bundle, last batch: ${version.runbot.state}`,
+                },
+                `${CHECK_ICONS[version.runbot.state]} runbot`
+            ),
+    ];
+}
+
+/**
+ * One row per version of a forward-port chain, then the targets it isn't forward-ported to
+ * yet. Clicking a row shows its PRs in the details panel.
+ *
+ * @param {Entry} entry
+ */
+function renderVersions(entry) {
+    const pending = entry.versions.filter((version) => !version.pullRequests.length);
+    return h(
+        "div",
+        { class: "versions" },
+        entry.versions
+            .filter((version) => version.pullRequests.length)
+            .map((version) => {
+                const key = getKey(
+                    version.pullRequests.find((pr) => pr.state === "OPEN") ||
+                        version.pullRequests[0]
+                );
+                return h(
+                    "div",
+                    {
+                        class: [
+                            "version",
+                            version.pullRequests.every((pr) => pr.state !== "OPEN") &&
+                                "closed",
+                            isDetailsOpen(entry.id, key) && "selected",
+                        ]
+                            .filter(Boolean)
+                            .join(" "),
+                        "data-key": key,
+                    },
+                    h("strong", { class: "target", title: version.branch }, version.target),
+                    h(
+                        "span",
+                        { class: "version-prs" },
+                        version.pullRequests.map((pr) =>
+                            h("span", { class: "pull-request" }, renderPullRequest(pr))
+                        )
+                    ),
+                    h(
+                        "span",
+                        { class: "checks" },
+                        renderStatus(version.pullRequests),
+                        renderVersionChecks(entry, version)
+                    )
+                );
+            }),
+        pending.length > 0 &&
+            h(
+                "div",
+                { class: "version pending", title: "Not forward-ported yet" },
+                h("span", { class: "target" }, "→"),
+                h("span", {}, pending.map((version) => version.target).join(", "))
+            )
+    );
 }
 
 /**
@@ -630,10 +774,11 @@ document.addEventListener("click", async (event) => {
         const card = event.target.closest(".entry");
         if (card && !event.target.closest("a, button, [popover]")) {
             const entry = getEntry(card.dataset.entryId);
-            if (isDetailsOpen(entry.id)) {
+            const key = event.target.closest(".version[data-key]")?.dataset.key;
+            if (isDetailsOpen(entry.id, key)) {
                 closeDetails();
             } else {
-                openDetails(entry);
+                openDetails(entry, key);
             }
         }
         return;
@@ -648,7 +793,7 @@ document.addEventListener("click", async (event) => {
 
 document.addEventListener("details:change", () => render());
 document.addEventListener("details:conversation-opened", (event) =>
-    markRead(event.detail.entryId)
+    markRead(event.detail.entryId, event.detail.key)
 );
 
 // "beforetoggle" doesn't bubble: listen to it during capture

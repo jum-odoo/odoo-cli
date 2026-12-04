@@ -1,6 +1,20 @@
 import { HIGHLIGHT, logger } from "../logger";
 import type { Check, CheckState } from "./github";
 
+/** PRs of one target branch of a forward-port chain, as listed by the mergebot. */
+export interface MergebotChainVersion {
+    /** Empty if the PR isn't forward-ported to `target` yet. */
+    pullRequests: { merged: boolean; number: number; repo: string }[];
+    target: string;
+}
+
+export interface MergebotPage {
+    /** Versions of the chain, oldest target first; empty if the page has no batch table. */
+    chain: MergebotChainVersion[];
+    /** Null if the page couldn't be parsed. */
+    status: MergebotStatus | null;
+}
+
 export interface MergebotStatus {
     /** Whether the PR is approved ("r+"), as the mergebot sees it. */
     approved: boolean;
@@ -53,6 +67,13 @@ const MERGEBOT_STATES: Record<string, MergebotState> = {
  * `<div class="alert alert-info"><p class="alert-danger">Blocked</p>`.
  */
 const RE_MERGEBOT_INFO = /<\/h1>.*?<div class="alert [^"]*">\s*(?:<p class="[^"]*">\s*)?(\w+)/s;
+/** Batch table of a PR page: one row per target branch, one column per repository. */
+const RE_MERGEBOT_TABLE = /<table class="table table-bordered table-sm">.*?<tbody>(.*?)<\/tbody>/s;
+/** Batch table row: its first cell is the target branch, empty for PRs without one. */
+const RE_MERGEBOT_TABLE_ROW = /<tr\b[^>]*>\s*<td>([^<]*)<\/td>(.*?)<\/tr>/gs;
+/** PR of a batch table cell: its state (e.g. "merged at <date>") and mergebot link. */
+const RE_MERGEBOT_TABLE_PR =
+    /<span title="([^"]*)"[^>]*>\s*<a href="\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)">/g;
 /** "Review" item of the to-do list of a blocked PR: class `ok` or `fail`. */
 const RE_MERGEBOT_REVIEW = /<li class="(\w*)">\s*Review\s*<\/li>/;
 const RUNBOT_BATCH_RESULTS: Record<string, CheckState> = {
@@ -76,20 +97,15 @@ const RUNBOT_URL = "https://runbot.odoo.com";
  *
  * @param {string} repo
  * @param {number} number
- * @returns {Promise<MergebotStatus | null>} null if the mergebot doesn't know the PR
+ * @returns {Promise<MergebotPage | null>} null if the page couldn't be fetched
  */
-export async function fetchMergebotStatus(repo: string, number: number) {
+export async function fetchMergebotPage(repo: string, number: number) {
     const url = `${MERGEBOT_URL}/${repo}/pull/${number}`;
     const html = await fetchOrNull(url, "text");
-    const state = html && MERGEBOT_STATES[html.match(RE_MERGEBOT_INFO)?.[1] ?? ""];
-    if (!state) {
+    if (!html) {
         return null;
     }
-    const approved =
-        state === "blocked"
-            ? html.match(RE_MERGEBOT_REVIEW)?.[1] === "ok"
-            : state !== "closed";
-    return { approved, state, url } satisfies MergebotStatus;
+    return { chain: parseMergebotChain(html), status: parseMergebotStatus(html, url) };
 }
 
 /**
@@ -168,4 +184,47 @@ async function fetchOrNull<T = string>(url: string, type: "json" | "text"): Prom
         logger.warn(`Could not fetch ${HIGHLIGHT.yellow(url)}: ${error}`);
         return null;
     }
+}
+
+/**
+ * The batch table of a PR page lists its whole forward-port chain, whichever PR of the chain
+ * the page is about. Its rows are target branches, oldest first, including those the chain
+ * isn't forward-ported to yet, while it can still be.
+ *
+ * @param {string} html
+ * @returns {MergebotChainVersion[]} oldest target first
+ */
+function parseMergebotChain(html: string) {
+    const tbody = html.match(RE_MERGEBOT_TABLE)?.[1] ?? "";
+    const chain: MergebotChainVersion[] = [];
+    for (const [, target, cells] of tbody.matchAll(RE_MERGEBOT_TABLE_ROW)) {
+        const pullRequests = Array.from(cells.matchAll(RE_MERGEBOT_TABLE_PR), (match) => ({
+            merged: match[1].startsWith("merged"),
+            number: Number(match[3]),
+            repo: match[2],
+        }));
+        if (target.trim() || pullRequests.length) {
+            chain.push({ pullRequests, target: target.trim() });
+        }
+    }
+    return chain;
+}
+
+/**
+ * The first info block after the title reads `Blocked`/`Ready`/`Staged`/..., and the "Review"
+ * item of a blocked PR has class `ok` or `fail`.
+ *
+ * @param {string} html
+ * @param {string} url
+ */
+function parseMergebotStatus(html: string, url: string): MergebotStatus | null {
+    const state = MERGEBOT_STATES[html.match(RE_MERGEBOT_INFO)?.[1] ?? ""];
+    if (!state) {
+        return null;
+    }
+    const approved =
+        state === "blocked"
+            ? html.match(RE_MERGEBOT_REVIEW)?.[1] === "ok"
+            : state !== "closed";
+    return { approved, state, url };
 }

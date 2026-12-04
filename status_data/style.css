@@ -189,6 +189,7 @@ main {
         .title,
         .entry-meta,
         .pull-requests,
+        .versions,
         .last-activity {
             filter: grayscale(1);
             opacity: 0.5;
@@ -276,24 +277,73 @@ main {
 .pull-requests {
     display: grid;
     gap: 0.25rem 0.75rem;
-    grid-template-columns: auto auto auto 1fr;
+    grid-template-columns: auto auto 1fr;
+
+    .pull-request {
+        align-items: center;
+        display: grid;
+        grid-column: 1 / -1;
+        grid-template-columns: subgrid;
+
+        & + .pull-request {
+            border-top: 1px solid var(--border);
+            padding-top: 0.25rem;
+        }
+    }
 }
 
-.pull-request {
-    align-items: center;
-    display: grid;
-    grid-column: 1 / -1;
-    grid-template-columns: subgrid;
-    row-gap: 0.25rem;
+.pull-request .repo {
+    color: var(--muted);
+    font-size: 0.8em;
+    font-weight: 600;
+}
 
-    & + & {
-        border-top: 1px solid var(--border);
-        padding-top: 0.25rem;
+/* Forward-port chain: target | PRs | statuses */
+.versions {
+    display: grid;
+    gap: 0 0.75rem;
+    grid-template-columns: auto 1fr auto;
+    margin: 0 -0.5rem;
+
+    .version {
+        align-items: center;
+        border-radius: 4px;
+        display: grid;
+        grid-column: 1 / -1;
+        grid-template-columns: subgrid;
+        padding: 0.2rem 0.5rem;
+
+        &:not(.pending):hover,
+        &.selected {
+            background: color-mix(in srgb, var(--accent) 10%, transparent);
+        }
+        &.closed {
+            filter: grayscale(1);
+            opacity: 0.55;
+        }
+        &.pending {
+            color: var(--muted);
+            cursor: default;
+            font-size: 0.85em;
+        }
     }
-    .repo {
-        color: var(--muted);
-        font-size: 0.8em;
-        font-weight: 600;
+    .target {
+        color: light-dark(#1d5aa0, #8cbcf0);
+        font-size: 0.9em;
+        white-space: nowrap;
+    }
+    .version-prs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.25rem 1rem;
+    }
+    .pull-request {
+        align-items: center;
+        display: inline-flex;
+        gap: 0.4rem;
+    }
+    .checks {
+        justify-content: flex-end;
     }
 }
 

@@ -2,27 +2,52 @@ import { readFile, writeFile } from "fs/promises";
 import { LocalError } from "../constants";
 import {
     fetchPullRequest,
-    findForwardPortBranches,
     findPullRequestNumbers,
-    FORWARD_PORT_SUFFIX,
     REPOSITORIES,
     resolveBranch,
     type PullRequest,
 } from "./github";
-import { fetchRunbotBundle, type RunbotBundle } from "./runbot";
+import { fetchMergebotPage, fetchRunbotBundle, type RunbotBundle } from "./runbot";
 
-/** A set of PRs sharing the same branch name, across `REPOSITORIES`. */
+/**
+ * A forward-port chain: one version per target branch, each having the PRs of a same branch
+ * name across `REPOSITORIES`. A PR that isn't forward-ported has a single version.
+ */
 export interface Entry {
     addedAt: string;
+    /** Head branch of the first version: the one the chain started from. */
     branch: string;
     column: Column;
+    /** Whether the chain is over (see `isDone`): it is no longer refreshed. */
+    done: boolean;
     /** Set when the last refresh failed; cleared on the next successful one. */
     error?: string;
     id: string;
-    /** Sorted by `REPOSITORIES` order. */
-    pullRequests: PullRequest[];
     refreshedAt: string;
+    /** Oldest target first. */
+    versions: Version[];
+}
+
+export interface RefreshResult {
+    /** Null if the entry was merged into another one while being refreshed. */
+    entry: Entry | null;
+    /** Ids of the entries merged into this one: they are part of its chain. */
+    removed: string[];
+}
+
+export interface Version {
+    /** Head branch of its PRs; empty if not forward-ported yet. */
+    branch: string;
+    /** Sorted by `REPOSITORIES` order; empty if not forward-ported yet. */
+    pullRequests: PullRequest[];
     /** Runbot bundle of the branch, shared by all its PRs; null if Runbot has none. */
+    runbot: RunbotBundle | null;
+    target: string;
+}
+
+/** Entry as saved before forward-port chains, migrated on load. */
+interface LegacyEntry extends Omit<Entry, "done" | "versions"> {
+    pullRequests: PullRequest[];
     runbot?: RunbotBundle | null;
 }
 
@@ -53,28 +78,30 @@ export class Store {
             throw new LocalError(`unknown column "${column}"`);
         }
         const branch = await resolveBranch(query);
-        if (this.entries.some((entry) => entry.branch === branch)) {
+        if (this._findEntriesOf(branch)) {
             throw new LocalError(`branch "${branch}" is already in the list`);
         }
         const numbers = await findPullRequestNumbers(branch);
         if (!numbers.size) {
             throw new LocalError(`no pull request found for branch "${branch}"`);
         }
+        const { fromMergebot, versions } = await fetchVersions([...numbers][0], []);
+        const existing = this._findEntriesOf(versions);
+        if (existing) {
+            throw new LocalError(
+                `its forward-port chain is already in the list (branch "${existing.branch}")`
+            );
+        }
         const now = new Date().toISOString();
-        const [pullRequests, runbot] = await Promise.all([
-            Promise.all([...numbers].map(([repo, number]) => fetchPullRequest(repo, number))),
-            fetchRunbotBundle(branch),
-        ]);
         const entry: Entry = {
             addedAt: now,
-            branch,
+            branch: getBranch(versions),
             column,
+            done: fromMergebot && isDone(versions),
             id: crypto.randomUUID(),
-            pullRequests,
             refreshedAt: now,
-            runbot,
+            versions,
         };
-        sortPullRequests(entry);
         this.entries.push(entry);
         await this.save();
         return entry;
@@ -97,6 +124,7 @@ export class Store {
         } catch {
             this.entries = [];
         }
+        this.entries = this.entries.map(migrateEntry);
         for (const entry of this.entries) {
             if (!COLUMNS.includes(entry.column)) {
                 entry.column = COLUMNS[0];
@@ -106,63 +134,65 @@ export class Store {
 
     /**
      * @param {string} id
+     * @param {string} [key] of the PR to mark as read (see `getKey`), defaults to all of them
      */
-    async markRead(id: string) {
+    async markRead(id: string, key?: string) {
         const entry = this.get(id);
-        for (const pr of entry.pullRequests) {
-            pr.readMessages = pr.messages;
+        for (const pr of getPullRequests(entry.versions)) {
+            if (!key || getKey(pr) === key) {
+                pr.readMessages = pr.messages;
+            }
         }
         await this.save();
         return entry;
     }
 
     /**
-     * Re-fetches the open PRs of an entry, and looks for a counterpart PR opened since then.
-     * Closed entries are frozen: they are never fetched again. A forward port getting closed
-     * brings in the next PRs of its chain, in the same column.
+     * Re-fetches the forward-port chain of an entry, and its open PRs. Entries holding PRs of
+     * the chain (e.g. forward ports added on their own) are merged into it. Done entries are
+     * frozen: they are never fetched again.
      *
      * @param {string} id
-     * @returns {Promise<Entry[]>} the refreshed entry, followed by the entries it brought in
+     * @returns {Promise<RefreshResult>}
      */
-    async refresh(id: string) {
+    async refresh(id: string): Promise<RefreshResult> {
         const entry = this.get(id);
-        if (isClosed(entry)) {
-            return [entry];
+        if (entry.done) {
+            return { entry, removed: [] };
         }
+        let removed: Entry[] = [];
         try {
-            const missingRepos = REPOSITORIES.filter(
-                (repo) => !entry.pullRequests.some((pr) => pr.repo === repo)
+            const seed = getSeed(entry);
+            const { fromMergebot, versions } = await fetchVersions(
+                [seed.repo, seed.number],
+                entry.versions,
+                (keys) => {
+                    removed = this.entries.filter(
+                        (other) =>
+                            other !== entry &&
+                            getPullRequests(other.versions).some((pr) => keys.has(getKey(pr)))
+                    );
+                    return [entry, ...removed].flatMap((e) => getPullRequests(e.versions));
+                }
             );
-            const [pullRequests, newNumbers, runbot] = await Promise.all([
-                Promise.all(
-                    entry.pullRequests.map((pr) =>
-                        pr.state === "OPEN"
-                            ? fetchPullRequest(pr.repo, pr.number, pr.readMessages)
-                            : pr
-                    )
-                ),
-                missingRepos.length
-                    ? findPullRequestNumbers(entry.branch, missingRepos)
-                    : new Map<string, number>(),
-                fetchRunbotBundle(entry.branch),
-            ]);
-            for (const [repo, number] of newNumbers) {
-                pullRequests.push(await fetchPullRequest(repo, number, 0));
+            // Merged into another entry refreshed meanwhile
+            if (!this.entries.includes(entry)) {
+                return { entry: null, removed: [] };
             }
-            entry.pullRequests = pullRequests;
-            entry.runbot = runbot;
-            sortPullRequests(entry);
+            // Some may have been removed meanwhile
+            removed = removed.filter((other) => this.entries.includes(other));
+            this.entries = this.entries.filter((other) => !removed.includes(other));
+            entry.versions = versions;
+            entry.branch = getBranch(versions);
+            entry.done = fromMergebot && isDone(versions);
             delete entry.error;
         } catch (error) {
+            removed = [];
             entry.error = error instanceof Error ? error.message : String(error);
         }
         entry.refreshedAt = new Date().toISOString();
         await this.save();
-        const result = [entry];
-        if (isClosed(entry) && entry.branch.endsWith(FORWARD_PORT_SUFFIX)) {
-            result.push(...(await this._addForwardPorts(entry)));
-        }
-        return result;
+        return { entry, removed: removed.map((other) => other.id) };
     }
 
     /**
@@ -180,36 +210,190 @@ export class Store {
     }
 
     /**
-     * @param {Entry} entry
+     * @param {string | Version[]} branchOrVersions
+     * @returns {Entry | undefined} the first entry having the branch, or one of the PRs
      */
-    private async _addForwardPorts(entry: Entry) {
-        const added: Entry[] = [];
-        try {
-            const branchLists = await Promise.all(
-                entry.pullRequests.map((pr) => findForwardPortBranches(pr.repo, pr.number))
+    private _findEntriesOf(branchOrVersions: string | Version[]) {
+        if (typeof branchOrVersions === "string") {
+            return this.entries.find((entry) =>
+                entry.versions.some((version) => version.branch === branchOrVersions)
             );
-            for (const branch of new Set(branchLists.flat())) {
-                if (!this.entries.some((other) => other.branch === branch)) {
-                    added.push(await this.add(branch, entry.column));
-                }
-            }
-        } catch (error) {
-            entry.error = `forward ports: ${error instanceof Error ? error.message : error}`;
-            await this.save();
         }
-        return added;
+        const keys = new Set(getPullRequests(branchOrVersions).map(getKey));
+        return this.entries.find((entry) =>
+            getPullRequests(entry.versions).some((pr) => keys.has(getKey(pr)))
+        );
     }
 }
 
 /**
- * @param {Entry} entry
+ * Fetches the versions of the forward-port chain of a PR from its mergebot page. PRs already
+ * known and closed aren't fetched again, nor are Runbot bundles of closed versions. Falls back
+ * to refreshing the known versions if the mergebot has no chain for the PR.
+ *
+ * @param {[string, number]} seed repository and number of a PR of the chain
+ * @param {Version[]} knownVersions
+ * @param {(keys: Set<string>) => PullRequest[]} [getKnownPullRequests] returns the known PRs
+ *  of the chain, given the keys (see `getKey`) of its PRs; defaults to those of `knownVersions`
+ * @returns {Promise<{ fromMergebot: boolean, versions: Version[] }>} `fromMergebot` is false
+ *  if the versions are the known ones (merged PRs are then only known as closed)
  */
-export function isClosed(entry: Entry) {
-    return entry.pullRequests.every((pr) => pr.state !== "OPEN");
+async function fetchVersions(
+    [repo, number]: [string, number],
+    knownVersions: Version[],
+    getKnownPullRequests?: (keys: Set<string>) => PullRequest[]
+) {
+    const page = await fetchMergebotPage(repo, number);
+    const chain = page?.chain.length
+        ? page.chain
+        : knownVersions.length
+          ? knownVersions.map(({ pullRequests, target }) => ({
+                pullRequests: pullRequests.map((pr) => ({ ...pr, merged: false })),
+                target,
+            }))
+          : [{ pullRequests: [{ merged: false, number, repo }], target: "" }];
+    const keys = new Set(chain.flatMap((version) => version.pullRequests.map(getKey)));
+    const knownPullRequests = new Map(
+        (getKnownPullRequests?.(keys) ?? getPullRequests(knownVersions)).map((pr) => [
+            getKey(pr),
+            pr,
+        ])
+    );
+    const knownBundles = new Map(knownVersions.map((version) => [version.branch, version.runbot]));
+    const isNewEntry = !knownVersions.length;
+
+    /**
+     * GitHub only knows Odoo PRs as closed, the mergebot closing them once merged.
+     *
+     * @param {{ merged: boolean, number: number, repo: string }} ref
+     */
+    const getPullRequest = async (ref: { merged: boolean; number: number; repo: string }) => {
+        const known = knownPullRequests.get(getKey(ref));
+        const pr =
+            known && known.state !== "OPEN" ? known : await fetchGitHubPullRequest(ref, known);
+        return ref.merged && pr.state !== "MERGED" ? { ...pr, state: "MERGED" as const } : pr;
+    };
+    /**
+     * @param {{ number: number, repo: string }} ref
+     * @param {PullRequest} [known]
+     */
+    const fetchGitHubPullRequest = async (
+        ref: { number: number; repo: string },
+        known?: PullRequest
+    ) => {
+        const pr = await fetchPullRequest(ref.repo, ref.number, {
+            mergebot: ref.repo === repo && ref.number === number ? page?.status : undefined,
+            readMessages: known?.readMessages,
+        });
+        // Open PRs new to a known entry have only unread messages
+        if (!known && !isNewEntry && pr.state === "OPEN") {
+            pr.readMessages = 0;
+        }
+        return pr;
+    };
+
+    const versions = await Promise.all(
+        chain.map(async ({ pullRequests: refs, target }): Promise<Version> => {
+            const pullRequests = await Promise.all(refs.map(getPullRequest));
+            const versionBranch = pullRequests[0]?.headRef ?? "";
+            // Counterparts unknown to the mergebot (e.g. if it can't be reached)
+            const missingRepos = REPOSITORIES.filter(
+                (repo) => !pullRequests.some((pr) => pr.repo === repo)
+            );
+            if (pullRequests.some((pr) => pr.state === "OPEN") && missingRepos.length) {
+                const numbers = await findPullRequestNumbers(versionBranch, missingRepos);
+                for (const [repo, number] of numbers) {
+                    pullRequests.push(await getPullRequest({ merged: false, number, repo }));
+                }
+            }
+            pullRequests.sort(
+                (a, b) => REPOSITORIES.indexOf(a.repo) - REPOSITORIES.indexOf(b.repo)
+            );
+            const closed = pullRequests.every((pr) => pr.state !== "OPEN");
+            return {
+                branch: versionBranch,
+                pullRequests,
+                runbot:
+                    !versionBranch || (closed && knownBundles.has(versionBranch))
+                        ? (knownBundles.get(versionBranch) ?? null)
+                        : await fetchRunbotBundle(versionBranch),
+                target: target || pullRequests[0]?.baseRef || "",
+            };
+        })
+    );
+    return { fromMergebot: Boolean(page?.chain.length), versions };
 }
 
-function sortPullRequests(entry: Entry) {
-    entry.pullRequests.sort(
-        (a, b) => REPOSITORIES.indexOf(a.repo) - REPOSITORIES.indexOf(b.repo)
+/**
+ * @param {Version[]} versions
+ */
+function getBranch(versions: Version[]) {
+    return versions.find((version) => version.branch)?.branch ?? "";
+}
+
+/**
+ * @param {{ number: number, repo: string }} pr
+ */
+function getKey(pr: { number: number; repo: string }) {
+    return `${pr.repo}#${pr.number}`;
+}
+
+/**
+ * @param {Version[]} versions
+ */
+function getPullRequests(versions: Version[]) {
+    return versions.flatMap((version) => version.pullRequests);
+}
+
+/**
+ * PR whose mergebot page is used to fetch the chain: the latest open one if any (as it has
+ * the most chances to be up to date), else the latest one.
+ *
+ * @param {Entry} entry
+ */
+function getSeed(entry: Entry) {
+    const pullRequests = getPullRequests(entry.versions);
+    return pullRequests.findLast((pr) => pr.state === "OPEN") ?? pullRequests.at(-1)!;
+}
+
+/**
+ * A chain is over once all its PRs are closed or merged, and its last one either targets
+ * master or was closed: it won't be forward-ported any further. A chain merged before master
+ * (e.g. limited by `fw=`) is never over, since the mergebot doesn't tell; refreshing it only
+ * costs a mergebot page.
+ *
+ * @param {Version[]} versions
+ */
+export function isDone(versions: Version[]) {
+    const pullRequests = getPullRequests(versions);
+    const last = versions.findLast((version) => version.pullRequests.length);
+    return (
+        pullRequests.every((pr) => pr.state !== "OPEN") &&
+        Boolean(
+            last &&
+                (last.target === "master" ||
+                    last.pullRequests.every((pr) => pr.state === "CLOSED"))
+        )
     );
+}
+
+/**
+ * @param {Entry | LegacyEntry} entry
+ * @returns {Entry}
+ */
+function migrateEntry(entry: Entry | LegacyEntry) {
+    if ("versions" in entry) {
+        return entry;
+    }
+    const { pullRequests, runbot, ...rest } = entry;
+    const versions: Version[] = [
+        {
+            branch: entry.branch,
+            pullRequests,
+            runbot: runbot ?? null,
+            target: pullRequests[0]?.baseRef ?? "",
+        },
+    ];
+    // Refreshed once, for merged PRs to be told apart from closed ones
+    return { ...rest, done: false, versions };
 }
