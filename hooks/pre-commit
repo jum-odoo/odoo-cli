@@ -2,20 +2,28 @@
 current_dir=$(cd -- "$(dirname "$0")" &> /dev/null && cd .. && pwd)
 
 # Enterprise has no templates of its own: `odoo tooling` takes them from the matching community
-# checkout (`<root>/enterprise[/<version>]` -> `<root>/community[/<version>]`)
+# checkout of the same workspace (`<root>/<workspace>/enterprise` -> `<root>/<workspace>/community`)
 tooling_dir="$current_dir/"
 tooling_dir="${tooling_dir/\/enterprise\///community/}addons/web/tooling"
 
-# The node packages are shared by every worktree, installed in the closest parent holding them
+# The node packages are shared by the workspace's checkouts, installed in the closest parent holding them
 package_dir="$current_dir"
 while [[ $package_dir != / && ! -f $package_dir/package.json ]]; do
     package_dir=$(dirname "$package_dir")
 done
 
-if
-    ! cmp -s -- "$tooling_dir/_package.json" "$package_dir/package.json" ||
-    ! cmp -s -- "$tooling_dir/_eslintignore" "$current_dir/.eslintignore" ||
-    ! cmp -s -- "$tooling_dir/_eslintrc.json" "$current_dir/.eslintrc.json"
+# Flat config (ESLint >= 9) when the templates ship one, legacy `.eslintrc.json` otherwise
+if [[ -f $tooling_dir/_eslint.config.cjs ]]; then
+    eslint_files=(_eslint.config.cjs:eslint.config.cjs _eslintignore:.eslint-ignore)
+else
+    eslint_files=(_eslintrc.json:.eslintrc.json _eslintignore:.eslintignore)
+fi
+outdated=
+cmp -s -- "$tooling_dir/_package.json" "$package_dir/package.json" || outdated=1
+for pair in "${eslint_files[@]}"; do
+    cmp -s -- "$tooling_dir/${pair%%:*}" "$current_dir/${pair#*:}" || outdated=1
+done
+if [[ -n $outdated ]]
 then
     echo "[PRE-COMMIT] [WARNING] Some of your config files are out of date. You may want to reload your tooling"
 fi

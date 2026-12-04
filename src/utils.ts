@@ -14,6 +14,7 @@ import {
     MANIFEST_FILE_NAME,
     RE_ODOO_VERSION,
     RE_VALID_MODULE_NAME,
+    WORKSPACE_PATH,
 } from "./constants";
 import { HIGHLIGHT, type Highlighter, logger } from "./logger";
 import { $, evalPython, spawnProcess } from "./process";
@@ -488,7 +489,7 @@ export async function getConfigValue(key: string) {
     return (await readOdooConfig()).get(key);
 }
 
-/** The database name(s) that will actually be used: given `-d`, else odoo.conf's `db_name`, else the worktree name. */
+/** The database name(s) that will actually be used: given `-d`, else odoo.conf's `db_name`, else the workspace name. */
 export async function getEffectiveDatabase(command: Command) {
     const values = command.getOptionValues("database");
     if (values.length) {
@@ -501,7 +502,7 @@ export async function getEffectiveDatabase(command: Command) {
             .map((value) => value.trim())
             .filter(Boolean);
     }
-    return [basename(COMMUNITY_PATH)];
+    return [basename(WORKSPACE_PATH)];
 }
 
 /** The HTTP port that will actually be used: given `-p`, else odoo.conf's `http_port`, else the default. */
